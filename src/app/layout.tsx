@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Playfair_Display, Lato } from "next/font/google";
 import "./globals.css";
 
@@ -15,6 +15,8 @@ const lato = Lato({
   display: "swap",
 });
 
+export const viewport: Viewport = { themeColor: "#F7F4EE" };
+
 export async function generateMetadata(): Promise<Metadata> {
   const names = process.env.COUPLE_NAMES ?? "Los Novios";
   return {
@@ -26,7 +28,7 @@ export async function generateMetadata(): Promise<Metadata> {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="es" className={`${playfair.variable} ${lato.variable}`}>
-      <body className="bg-cream text-dark antialiased font-lato">{children}</body>
+      <body className="text-olive antialiased font-lato">{children}</body>
     </html>
   );
 }

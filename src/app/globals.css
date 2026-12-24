@@ -1,27 +1,40 @@
 @import "tailwindcss";
 
 @theme {
-  /* Colors */
-  --color-cream:      #FDF8F0;
-  --color-gold:       #C9A84C;
-  --color-gold-light: #E8D5A3;
-  --color-rose:       #E8B4B8;
-  --color-warm-brown: #8B7355;
-  --color-dark:       #2C2C2C;
+  /* Paleta de la boda.
+     Texto y botones: olive (6.4:1 sobre ivory, 4.8:1 sobre champagne).
+     sage, champagne y rose no contrastan lo suficiente para texto sobre
+     fondo claro: úsalos en bordes, fondos y adornos. */
+  --color-ivory:      #F7F4EE; /* Blanco Avery   — fondo */
+  --color-sage:       #9CAF88; /* Verde salvia   — bordes y adornos */
+  --color-champagne:  #E3D3B5; /* Champagne      — superficies suaves */
+  --color-rose:       #D9B8B0; /* Rosa empolvado — pétalos y detalles */
+  --color-olive:      #4F5D47; /* Oliva profundo — texto y botones */
+  --color-olive-deep: #252C21; /* Oliva oscurecido — solo el fondo de la galería */
 
   /* Font families — reference CSS vars injected by next/font */
   --font-playfair: var(--playfair-font), Georgia, "Times New Roman", serif;
   --font-lato:     var(--lato-font), system-ui, sans-serif;
 }
 
-html { scroll-behavior: smooth; }
+@layer base {
+  html { scroll-behavior: smooth; }
 
-body {
-  background-color: #FDF8F0;
-  background-image:
-    radial-gradient(ellipse at 15% 40%, rgba(232, 180, 184, 0.08) 0%, transparent 60%),
-    radial-gradient(ellipse at 85% 15%, rgba(201, 168, 76, 0.06) 0%, transparent 55%),
-    radial-gradient(ellipse at 50% 90%, rgba(232, 180, 184, 0.06) 0%, transparent 50%);
+  body {
+    background-color: var(--color-ivory);
+    background-image:
+      radial-gradient(ellipse at 15% 40%, rgba(217, 184, 176, 0.16) 0%, transparent 60%),
+      radial-gradient(ellipse at 85% 15%, rgba(156, 175, 136, 0.14) 0%, transparent 55%),
+      radial-gradient(ellipse at 50% 90%, rgba(227, 211, 181, 0.20) 0%, transparent 50%);
+  }
+
+  button:not(:disabled) { cursor: pointer; }
+
+  :focus-visible {
+    outline: 2px solid var(--color-olive);
+    outline-offset: 2px;
+  }
+  dialog :focus-visible { outline-color: var(--color-ivory); }
 }
 
 /* ── Keyframes ────────────────────────────────────────────────────────────────── */
@@ -31,40 +44,12 @@ body {
   to   { opacity: 1; transform: translateY(0); }
 }
 
-@keyframes ring-pulse {
-  0%, 100% { opacity: 0.08; transform: scale(1); }
-  50%       { opacity: 0.22; transform: scale(1.05); }
-}
-
-@keyframes ring-pulse-slow {
-  0%, 100% { opacity: 0.04; transform: scale(1); }
-  50%       { opacity: 0.13; transform: scale(1.07); }
-}
-
 /* Pétalos suben lentamente mientras rotan */
 @keyframes petal-float {
   0%   { transform: translateY(60px)  rotate(0deg);   opacity: 0; }
-  8%   { opacity: 0.4; }
-  92%  { opacity: 0.4; }
+  8%   { opacity: 0.6; }
+  92%  { opacity: 0.6; }
   100% { transform: translateY(-150px) rotate(210deg); opacity: 0; }
-}
-
-/* Ícono de cámara flota suavemente */
-@keyframes icon-float {
-  0%, 100% { transform: translateY(0px); }
-  50%       { transform: translateY(-7px); }
-}
-
-/* Brillo pulsante en el borde de la drop zone */
-@keyframes border-glow {
-  0%, 100% { box-shadow: 0 0 0px 0px rgba(201, 168, 76, 0.00); }
-  50%       { box-shadow: 0 0 18px 4px rgba(201, 168, 76, 0.13); }
-}
-
-/* Decoraciones giratorias (❖ del divider, estrella del hero) */
-@keyframes slow-spin {
-  from { transform: rotate(0deg); }
-  to   { transform: rotate(360deg); }
 }
 
 /* Ken Burns — barre la imagen verticalmente dentro del slot */
@@ -90,25 +75,34 @@ body {
 }
 
 /* ── Clases de animación ──────────────────────────────────────────────────────── */
+/* Movimiento continuo: solo pétalos (portada) y barrido del mosaico (galería). */
 
-.animate-fade-in-up      { animation: fade-in-up     0.65s ease-out both; }
-.animate-ring-pulse      { animation: ring-pulse      4s   ease-in-out infinite; }
-.animate-ring-pulse-slow { animation: ring-pulse-slow 6s   ease-in-out infinite; }
-.animate-icon-float      { animation: icon-float      3s   ease-in-out infinite; }
-.animate-border-glow     { animation: border-glow     3s   ease-in-out infinite; }
-.animate-slow-spin       { animation: slow-spin       20s  linear infinite; }
-.animate-slide-up-fade   { animation: slide-up-fade   0.35s ease-out both; }
-.animate-modal-enter     { animation: modal-enter     0.25s ease-out both; }
+.animate-fade-in-up    { animation: fade-in-up    0.65s ease-out both; }
+.animate-slide-up-fade { animation: slide-up-fade 0.35s ease-out both; }
+.animate-modal-enter   { animation: modal-enter   0.25s ease-out both; }
 /* alternate → invierte suavemente al llegar al final, sin salto */
-.animate-pan-down        { animation: pan-down 18s ease-in-out infinite alternate; }
-.animate-pan-up          { animation: pan-up   18s ease-in-out infinite alternate; }
+.animate-pan-down      { animation: pan-down 18s ease-in-out infinite alternate; }
+.animate-pan-up        { animation: pan-up   18s ease-in-out infinite alternate; }
 
 /* ── Pétalo decorativo ────────────────────────────────────────────────────────── */
 
 .petal {
   position: absolute;
   border-radius: 60% 40% 60% 40%;
-  background: rgba(232, 180, 184, 0.52);
+  background: var(--color-rose);
+  opacity: 0;
   pointer-events: none;
   animation: petal-float linear infinite;
+}
+
+/* ── "Reducir movimiento" activado en el dispositivo ──────────────────────────── */
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .petal { display: none; }
+  .animate-fade-in-up,
+  .animate-slide-up-fade,
+  .animate-modal-enter,
+  .animate-pan-down,
+  .animate-pan-up { animation: none; }
 }

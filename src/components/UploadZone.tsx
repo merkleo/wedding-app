@@ -1,22 +1,47 @@
 "use client";
 
-import { useState, useRef, DragEvent, ChangeEvent } from "react";
+import { useState, useRef, useEffect, DragEvent, ChangeEvent } from "react";
+import { looksLikeImage } from "@/lib/imageTypes";
+import type { UploadErrorCode, UploadResult } from "@/lib/types";
 
 interface Props {
   onSuccess: () => void;
 }
 
 interface Preview {
+  /** Identifica la foto ante el servidor: un reintento con el mismo id no duplica */
+  id: string;
   file: File;
   url: string;
+  error?: UploadErrorCode;
+  /** El navegador no sabe mostrar este formato (p. ej. HEIC en Chrome de escritorio) */
+  noPreview?: boolean;
 }
+
+type Status = { kind: "ok" | "err"; text: string } | null;
 
 // ─── Constantes ───────────────────────────────────────────────────────────────
 
-const MAX_DIM       = 2048; // px — Sharp reduce aún más en el servidor (≤ 1414)
-const CHUNK_SIZE    = 5;    // fotos por request al servidor
-const CHUNK_PARALLEL = 2;   // requests enviados simultáneamente
+const MAX_DIM        = 2048; // px — Sharp reduce aún más en el servidor (≤ 1414)
+const CHUNK_SIZE     = 5;    // fotos por request al servidor
+const CHUNK_PARALLEL = 2;    // requests enviados simultáneamente
                              // (2 chunks × 5 fotos = 10 fotos procesándose a la vez en servidor)
+
+const ERROR_LABEL: Record<UploadErrorCode, string> = {
+  format: "Formato no compatible",
+  size:   "Supera los 50 MB",
+  server: "No se subió",
+};
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+const plural = (n: number) => `${n} foto${n === 1 ? "" : "s"}`;
+
+// crypto.randomUUID() solo existe en HTTPS; getRandomValues funciona siempre
+function newId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 /** Intenta codificar un Canvas al formato/calidad dados.
  *  Devuelve null si el browser no soporta ese formato. */
@@ -40,12 +65,11 @@ function tryEncode(canvas: HTMLCanvasElement, mime: string, quality: number): Pr
 //
 // HEIC/HEIF:
 //   • iOS (Safari / Chrome / Firefox) → todos usan WebKit → createImageBitmap
-//     soporta HEIC → se comprime igual que el resto ✅
+//     soporta HEIC → se comprime igual que el resto
 //   • Desktop Chrome/Firefox → createImageBitmap lanza error → catch →
-//     se envía el original (fallback automático, caso muy raro en una boda) ✅
+//     se envía el original; si el servidor tampoco puede leerlo, lo indica en esa foto
 //
 async function compressImage(file: File): Promise<File> {
-
   try {
     const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
     const { width, height } = bitmap;
@@ -76,8 +100,42 @@ async function compressImage(file: File): Promise<File> {
       { type: blob.type }
     );
   } catch {
-    return file; // ante cualquier error, el servidor siempre puede manejarlo
+    return file; // ante cualquier error, se envía el original
   }
+}
+
+// ─── Envío ────────────────────────────────────────────────────────────────────
+
+type Outgoing = { id: string; file: File };
+
+/** Envía un grupo y devuelve siempre un resultado por foto, incluso sin conexión. */
+async function sendChunk(chunk: Outgoing[], message: string): Promise<UploadResult[]> {
+  let results: UploadResult[] = [];
+  try {
+    const form = new FormData();
+    chunk.forEach(({ id, file }) => {
+      form.append("files", file);
+      form.append("ids", id);
+    });
+    if (message) form.append("message", message);
+
+    const res = await fetch("/api/upload", { method: "POST", body: form });
+    if (res.ok) results = ((await res.json()) as { results?: UploadResult[] }).results ?? [];
+  } catch {
+    /* red caída o respuesta ilegible: se tratan como no subidas, abajo */
+  }
+  const byId = new Map(results.map((r) => [r.id, r]));
+  return chunk.map(({ id }) => byId.get(id) ?? { id, ok: false, error: "server" });
+}
+
+function failureText(saved: number, failed: UploadErrorCode[]): string {
+  const retry   = failed.filter((e) => e === "server").length;
+  const blocked = failed.length - retry;
+  const parts: string[] = [];
+  if (saved)   parts.push(`${plural(saved)} ya ${saved === 1 ? "está" : "están"} en el álbum.`);
+  if (retry)   parts.push(`${plural(retry)} no se ${retry === 1 ? "subió" : "subieron"}. Revisa tu conexión y reintenta.`);
+  if (blocked) parts.push(`${plural(blocked)} no se ${blocked === 1 ? "puede" : "pueden"} subir: el motivo aparece sobre ${blocked === 1 ? "la foto" : "cada foto"}.`);
+  return parts.join(" ");
 }
 
 // ─── Componente ───────────────────────────────────────────────────────────────
@@ -89,110 +147,120 @@ export default function UploadZone({ onSuccess }: Props) {
   const [uploading, setUploading] = useState(false);
   const [progText,  setProgText]  = useState("");
   const [progPct,   setProgPct]   = useState(0);
-  const [status,    setStatus]    = useState<"idle" | "ok" | "err">("idle");
-  const [errMsg,    setErrMsg]    = useState("");
-  const inputRef = useRef<HTMLInputElement>(null);
+  const [status,    setStatus]    = useState<Status>(null);
+  const pickRef   = useRef<HTMLInputElement>(null);
+  const cameraRef = useRef<HTMLInputElement>(null);
+  const statusRef = useRef<HTMLDivElement>(null);
 
-  function addFiles(list: FileList | null) {
-    if (!list) return;
-    const imgs = Array.from(list).filter((f) => f.type.startsWith("image/"));
+  // "format" y "size" fallarían siempre: no se vuelven a enviar
+  const pending  = previews.filter((p) => !p.error || p.error === "server");
+  const retrying = pending.length > 0 && pending.every((p) => p.error === "server");
+
+  // Al terminar desaparecen las miniaturas y la página se encoge:
+  // sin esto, el agradecimiento quedaría fuera de la vista
+  useEffect(() => {
+    if (status?.kind === "ok") statusRef.current?.scrollIntoView({ block: "center" });
+  }, [status]);
+
+  function addFiles(files: File[]) {
+    if (!files.length) return;
+    const images   = files.filter(looksLikeImage);
+    const rejected = files.filter((f) => !looksLikeImage(f));
+
     setPreviews((prev) => [
       ...prev,
-      ...imgs.map((file) => ({ file, url: URL.createObjectURL(file) })),
+      ...images.map((file) => ({ id: newId(), file, url: URL.createObjectURL(file) })),
     ]);
-    setStatus("idle");
+
+    if (!rejected.length) { setStatus(null); return; }
+    const names = rejected.slice(0, 3).map((f) => f.name).join(", ");
+    const more  = rejected.length > 3 ? ` y ${rejected.length - 3} más` : "";
+    setStatus({ kind: "err", text: `Solo se aceptan fotos. No añadimos: ${names}${more}.` });
   }
 
-  function removePreview(i: number) {
-    setPreviews((prev) => {
-      URL.revokeObjectURL(prev[i].url);
-      return prev.filter((_, idx) => idx !== i);
-    });
+  function onPick(e: ChangeEvent<HTMLInputElement>) {
+    // Copiar antes de vaciar el input; vaciarlo permite volver a elegir la misma foto
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = "";
+    addFiles(files);
+  }
+
+  function removePreview(id: string) {
+    const target = previews.find((p) => p.id === id);
+    if (target) URL.revokeObjectURL(target.url);
+    setPreviews((prev) => prev.filter((p) => p.id !== id));
+    setStatus(null);
   }
 
   function onDrop(e: DragEvent<HTMLDivElement>) {
     e.preventDefault();
     setDragging(false);
-    addFiles(e.dataTransfer.files);
+    if (!uploading) addFiles(Array.from(e.dataTransfer.files));
   }
 
   async function handleUpload() {
-    if (!previews.length || uploading) return;
+    if (!pending.length || uploading) return;
     setUploading(true);
-    setStatus("idle");
-    setErrMsg("");
+    setStatus(null);
 
-    const total = previews.length;
+    const total = pending.length;
+    const text  = message.trim();
 
-    try {
-      // ── Fase 1 (0 → 50 %): compresión en el browser ──────────────────────
-      // Cada foto se procesa en GPU vía Canvas → muy rápido (~50-200 ms/foto)
-      const compressed: File[] = [];
-
-      for (let i = 0; i < total; i++) {
-        setProgText(`Comprimiendo ${i + 1} de ${total}…`);
-        setProgPct(Math.round(((i + 0.5) / total) * 50));
-        compressed.push(await compressImage(previews[i].file));
-      }
-
-      // ── Fase 2 (50 → 100 %): subida por grupos de chunks en paralelo ────────
-      //
-      // Enviamos CHUNK_PARALLEL requests simultáneamente al servidor.
-      // Cada request procesa hasta CHUNK_SIZE fotos con MAX_CONCURRENT=5 workers.
-      // Mientras el servidor sube las fotos del chunk A a NextCloud, ya tiene
-      // el chunk B procesándose → CPU y red nunca esperan la una a la otra.
-      //
-      // Ejemplo para 18 fotos (4 chunks):
-      //   Ronda 1: chunk[0] (fotos 1-5)  ┐ en paralelo → ~4 s
-      //            chunk[1] (fotos 6-10) ┘
-      //   Ronda 2: chunk[2] (fotos 11-15) ┐ en paralelo → ~4 s
-      //            chunk[3] (fotos 16-18) ┘
-      //   Total: ~8 s  vs  ~16 s con chunks secuenciales
-
-      let done = 0;
-
-      // Construir array de todos los chunks
-      const chunks: File[][] = [];
-      for (let c = 0; c * CHUNK_SIZE < compressed.length; c++) {
-        chunks.push(compressed.slice(c * CHUNK_SIZE, (c + 1) * CHUNK_SIZE));
-      }
-
-      // Enviar en grupos de CHUNK_PARALLEL
-      for (let g = 0; g < chunks.length; g += CHUNK_PARALLEL) {
-        const group = chunks.slice(g, g + CHUNK_PARALLEL);
-        setProgText(`Subiendo… ${done} de ${total} listas`);
-        setProgPct(Math.round(50 + (done / total) * 50));
-
-        await Promise.all(group.map(async (slice) => {
-          const form = new FormData();
-          slice.forEach((f) => form.append("files", f));
-          if (message.trim()) form.append("message", message.trim());
-
-          const res  = await fetch("/api/upload", { method: "POST", body: form });
-          const data = await res.json() as { error?: string };
-          if (!res.ok) throw new Error(data.error ?? "Error al subir");
-
-          // JS es single-threaded: done += es atómico aquí
-          done += slice.length;
-          setProgPct(Math.round(50 + (done / total) * 50));
-          setProgText(`Subiendo… ${done} de ${total} listas`);
-        }));
-      }
-
-      // ── Éxito ─────────────────────────────────────────────────────────────
-      previews.forEach(({ url }) => URL.revokeObjectURL(url));
-      setPreviews([]);
-      setMessage("");
-      setStatus("ok");
-      onSuccess();
-    } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : "Error desconocido");
-      setStatus("err");
-    } finally {
-      setUploading(false);
-      setProgText("");
-      setProgPct(0);
+    // ── Fase 1 (0 → 50 %): compresión en el browser ────────────────────────
+    const outgoing: Outgoing[] = [];
+    for (const [i, { id, file }] of pending.entries()) {
+      setProgText(`Preparando ${i + 1} de ${total}…`);
+      setProgPct(Math.round(((i + 0.5) / total) * 50));
+      outgoing.push({ id, file: await compressImage(file) });
     }
+
+    // ── Fase 2 (50 → 100 %): grupos de CHUNK_SIZE, CHUNK_PARALLEL a la vez ──
+    // Si un grupo falla, los demás continúan.
+    const chunks: Outgoing[][] = [];
+    for (let c = 0; c < outgoing.length; c += CHUNK_SIZE) {
+      chunks.push(outgoing.slice(c, c + CHUNK_SIZE));
+    }
+
+    const results = new Map<string, UploadResult>();
+    const report = () => {
+      setProgText(`Subiendo… ${results.size} de ${total}`);
+      setProgPct(Math.round(50 + (results.size / total) * 50));
+    };
+
+    for (let g = 0; g < chunks.length; g += CHUNK_PARALLEL) {
+      report();
+      await Promise.all(chunks.slice(g, g + CHUNK_PARALLEL).map(async (chunk) => {
+        (await sendChunk(chunk, text)).forEach((r) => results.set(r.id, r));
+        report();
+      }));
+    }
+
+    // ── Resultado: solo quedan en pantalla las fotos que no se guardaron ────
+    const isSaved = (p: Preview) => results.get(p.id)?.ok === true;
+    const saved   = pending.filter(isSaved);
+    const left    = previews
+      .filter((p) => !isSaved(p))
+      .map((p) => ({ ...p, error: results.get(p.id)?.error ?? p.error }));
+
+    saved.forEach(({ url }) => URL.revokeObjectURL(url));
+    setPreviews(left);
+
+    if (left.length) {
+      setStatus({ kind: "err", text: failureText(saved.length, left.map((p) => p.error ?? "server")) });
+    } else {
+      setMessage("");
+      setStatus({
+        kind: "ok",
+        text: saved.length === 1
+          ? "¡Gracias! Tu foto ya está en el álbum."
+          : `¡Gracias! Tus ${saved.length} fotos ya están en el álbum.`,
+      });
+    }
+
+    setUploading(false);
+    setProgText("");
+    setProgPct(0);
+    if (saved.length) onSuccess();
   }
 
   // ── Render ─────────────────────────────────────────────────────────────────
@@ -200,145 +268,199 @@ export default function UploadZone({ onSuccess }: Props) {
   return (
     <div className="w-full max-w-2xl mx-auto space-y-5">
 
-      {/* Drop zone */}
+      {/* Elegir fotos */}
       <div
-        onClick={() => !uploading && inputRef.current?.click()}
-        onDrop={(e) => { if (!uploading) onDrop(e); }}
+        onDrop={onDrop}
         onDragOver={(e) => { e.preventDefault(); if (!uploading) setDragging(true); }}
         onDragLeave={() => setDragging(false)}
         className={[
-          "relative cursor-pointer rounded-2xl border-2 border-dashed p-12",
-          "text-center select-none transition-[transform,background-color,border-color] duration-300",
-          !uploading && "animate-border-glow",
-          dragging
-            ? "border-gold bg-gold/10 scale-[1.01]"
-            : "border-gold/40 bg-white/40 hover:border-gold hover:bg-gold/5",
-          uploading && "pointer-events-none opacity-60",
+          "rounded-2xl border-2 border-dashed p-6 sm:p-10 text-center",
+          "transition-colors duration-200",
+          dragging ? "border-olive bg-champagne/50" : "border-sage bg-white/50",
+          uploading && "opacity-60",
         ].filter(Boolean).join(" ")}
       >
-        <input
-          ref={inputRef}
-          type="file"
-          accept="image/*"
-          multiple
-          className="hidden"
-          onChange={(e: ChangeEvent<HTMLInputElement>) => addFiles(e.target.files)}
-        />
-        <div className="flex flex-col items-center gap-4">
-          <svg className="w-12 h-12 text-gold/60 animate-icon-float" fill="none" viewBox="0 0 48 48"
-               stroke="currentColor" strokeWidth={1.2}>
-            <path strokeLinecap="round" strokeLinejoin="round"
-              d="M6 34l10-12 7 8 5-6 8 10H6zM34 16a4 4 0 11-8 0 4 4 0 018 0z" />
-            <rect x="3" y="8" width="42" height="32" rx="4" strokeLinecap="round" />
-          </svg>
-          <div>
-            <p className="font-playfair text-xl text-warm-brown">Arrastra tus fotos aquí</p>
-            <p className="mt-1 text-sm text-warm-brown/50">o haz clic para seleccionar</p>
-          </div>
-          <p className="text-xs text-warm-brown/30">JPG · PNG · WEBP · HEIC · máx. 50 MB por foto</p>
+        <input ref={pickRef}   type="file" accept="image/*" multiple className="hidden"
+               aria-label="Elegir fotos" onChange={onPick} />
+        <input ref={cameraRef} type="file" accept="image/*" capture="environment" className="hidden"
+               aria-label="Tomar foto" onChange={onPick} />
+
+        <div className="flex flex-col sm:flex-row sm:justify-center gap-3">
+          <button
+            type="button"
+            disabled={uploading}
+            onClick={() => pickRef.current?.click()}
+            className={[
+              "min-h-14 px-8 rounded-xl font-lato font-bold text-lg",
+              "flex items-center justify-center gap-3",
+              "transition duration-150 active:scale-[0.98]",
+              // Con fotos ya elegidas, la acción principal pasa a ser "Compartir"
+              previews.length
+                ? "border border-olive text-olive hover:bg-olive/10"
+                : "bg-olive text-ivory hover:brightness-110",
+            ].join(" ")}
+          >
+            <svg className="w-6 h-6 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                 strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="2.5" />
+              <circle cx="8.5" cy="9.5" r="1.5" />
+              <path d="M21 16l-5-5L5 20" />
+            </svg>
+            {previews.length ? "Añadir más fotos" : "Elegir fotos"}
+          </button>
+
+          {/* En computadora `capture` se ignora y abriría el mismo selector */}
+          <button
+            type="button"
+            disabled={uploading}
+            onClick={() => cameraRef.current?.click()}
+            className="hidden pointer-coarse:flex min-h-14 px-8 rounded-xl font-lato font-bold text-lg
+                       items-center justify-center gap-3 border border-olive text-olive
+                       hover:bg-olive/10 transition duration-150 active:scale-[0.98]"
+          >
+            <svg className="w-6 h-6 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                 strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M4 7h3l2-3h6l2 3h3a1 1 0 011 1v11a1 1 0 01-1 1H4a1 1 0 01-1-1V8a1 1 0 011-1z" />
+              <circle cx="12" cy="13" r="4" />
+            </svg>
+            Tomar foto
+          </button>
         </div>
+
+        <p className="mt-4 text-sm text-olive hidden pointer-fine:block">
+          También puedes arrastrarlas aquí
+        </p>
       </div>
 
-      {/* Previews */}
       {previews.length > 0 && (
-        <div className="grid grid-cols-3 sm:grid-cols-4 gap-3">
-          {previews.map((p, i) => (
-            <div
-              key={i}
-              className="relative group aspect-square transition-transform duration-200
-                         hover:[transform:perspective(400px)_rotateY(4deg)_scale(1.03)]"
-            >
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={p.url} alt=""
-                   className="w-full h-full object-cover rounded-xl shadow-sm" />
-              {!uploading && (
-                <button
-                  onClick={() => removePreview(i)}
-                  className="absolute top-1 right-1 flex items-center justify-center
-                             w-6 h-6 rounded-full bg-black/50 text-white text-xs
-                             opacity-0 group-hover:opacity-100 transition-opacity"
-                >✕</button>
-              )}
-            </div>
-          ))}
-        </div>
+        <>
+          {/* Dedicatoria — 16px: con menos, iOS hace zoom al enfocar */}
+          <div>
+            <label htmlFor="dedicatoria" className="block mb-1.5 font-lato font-bold text-olive">
+              Dedicatoria <span className="font-normal">(opcional)</span>
+            </label>
+            <textarea
+              id="dedicatoria"
+              value={message}
+              onChange={(e) => setMessage(e.target.value)}
+              disabled={uploading}
+              placeholder="Escribe unas palabras para los novios…"
+              maxLength={300}
+              rows={2}
+              className="block w-full rounded-xl border border-olive/60 bg-white/70 px-4 py-3
+                         font-lato text-base text-olive placeholder:text-olive/80
+                         resize-none disabled:opacity-60"
+            />
+            <p className="mt-1 flex justify-between gap-4 text-xs text-olive">
+              <span>Aparecerá en todas las fotos de este envío.</span>
+              <span>{message.length}/300</span>
+            </p>
+          </div>
+
+          {/* Fotos elegidas */}
+          <ul className="grid grid-cols-3 sm:grid-cols-4 gap-3">
+            {previews.map((p, i) => (
+              <li key={p.id} className="relative aspect-square rounded-xl overflow-hidden bg-champagne/50">
+                {p.noPreview ? (
+                  <span className="block p-2 pr-10 text-xs text-olive break-all line-clamp-3">
+                    {p.file.name}
+                  </span>
+                ) : (
+                  /* eslint-disable-next-line @next/next/no-img-element */
+                  <img
+                    src={p.url}
+                    alt={`Foto elegida ${i + 1}`}
+                    className="w-full h-full object-cover"
+                    onError={() => setPreviews((prev) =>
+                      prev.map((x) => (x.id === p.id ? { ...x, noPreview: true } : x)))}
+                  />
+                )}
+
+                {p.error && (
+                  <span className="absolute inset-x-0 bottom-0 bg-red-800 text-white text-xs
+                                   leading-tight text-center px-1 py-1.5">
+                    {ERROR_LABEL[p.error]}
+                  </span>
+                )}
+
+                {/* Área táctil de 44px; el círculo visible es menor para no tapar la foto */}
+                {!uploading && (
+                  <button
+                    type="button"
+                    aria-label={`Quitar foto ${i + 1}`}
+                    onClick={() => removePreview(p.id)}
+                    className="group absolute top-0 right-0 w-11 h-11 flex items-center justify-center"
+                  >
+                    <span className="w-7 h-7 rounded-full bg-olive-deep/85 text-ivory
+                                     flex items-center justify-center group-active:scale-90 transition-transform">
+                      <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                           strokeWidth={3} strokeLinecap="round" aria-hidden="true">
+                        <path d="M5 5l14 14M19 5L5 19" />
+                      </svg>
+                    </span>
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </>
       )}
 
-      {/* Dedicatoria */}
-      <div>
-        <textarea
-          value={message}
-          onChange={(e) => setMessage(e.target.value)}
-          disabled={uploading}
-          placeholder="Escribe una dedicatoria para los novios… (opcional)"
-          maxLength={300}
-          rows={3}
-          className="w-full rounded-xl border border-gold/30 bg-white/60 px-4 py-3
-                     font-lato text-sm text-dark placeholder:text-warm-brown/35
-                     focus:outline-none focus:border-gold focus:ring-1 focus:ring-gold/30
-                     resize-none transition-colors duration-200
-                     disabled:opacity-50 disabled:cursor-not-allowed"
-        />
-        <p className="text-right text-xs text-warm-brown/35 mt-1">{message.length}/300</p>
-      </div>
-
-      {/* Botón + barra de progreso */}
-      <div className="space-y-2.5">
-        <button
-          onClick={handleUpload}
-          disabled={!previews.length || uploading}
-          className="relative overflow-hidden w-full py-4 rounded-xl bg-gold font-playfair text-white text-lg
-                     tracking-wide transition-all duration-300
-                     hover:brightness-110 hover:shadow-lg hover:shadow-gold/25
-                     active:scale-[0.99] disabled:opacity-40 disabled:cursor-not-allowed
-                     group/btn"
-        >
-          {/* Shimmer en hover */}
-          <span
-            aria-hidden="true"
-            className="absolute inset-0 -skew-x-12 -translate-x-full
-                       group-hover/btn:translate-x-full
-                       bg-gradient-to-r from-transparent via-white/20 to-transparent
-                       transition-transform duration-700 ease-in-out pointer-events-none"
-          />
-          {uploading ? (
-            <span className="flex items-center justify-center gap-2 text-base">
-              <span className="inline-block w-4 h-4 border-2 border-white/30
-                               border-t-white rounded-full animate-spin shrink-0" />
-              {progText || "Preparando…"}
-            </span>
-          ) : (
-            previews.length
-              ? `Compartir ${previews.length} foto${previews.length > 1 ? "s" : ""}`
-              : "Selecciona fotos"
+      {/* Estado + compartir. `sticky` mantiene el botón a mano aunque haya muchas
+          fotos, y al llegar al final vuelve a su sitio sin tapar nada. */}
+      <div
+        className={previews.length
+          ? "sticky bottom-3 z-20 space-y-3 rounded-2xl border border-sage bg-ivory p-3 shadow-lg shadow-olive/15"
+          : ""}
+      >
+        <div ref={statusRef} role="status">
+          {status && (
+            <p className={[
+              "py-3 px-4 rounded-xl font-lato text-center animate-slide-up-fade",
+              status.kind === "ok" ? "bg-sage/30 text-olive-deep" : "bg-red-50 text-red-800",
+            ].join(" ")}>
+              {status.text}
+            </p>
           )}
-        </button>
-
-        {/* Barra de progreso — visible solo durante la carga */}
-        <div className={[
-          "w-full h-1.5 rounded-full overflow-hidden transition-opacity duration-300",
-          uploading ? "opacity-100 bg-gold/15" : "opacity-0",
-        ].join(" ")}>
-          <div
-            className="h-full bg-gold rounded-full transition-all duration-500 ease-out"
-            style={{ width: `${progPct}%` }}
-          />
         </div>
-      </div>
 
-      {/* Resultado */}
-      {status === "ok" && (
-        <p className="text-center py-3 rounded-xl bg-emerald-50 text-emerald-700
-                      text-sm font-lato animate-slide-up-fade">
-          ✨ ¡Fotos compartidas! Gracias por ser parte de este momento.
-        </p>
-      )}
-      {status === "err" && (
-        <p className="text-center py-3 rounded-xl bg-red-50 text-red-600
-                      text-sm font-lato">
-          ⚠️ {errMsg}
-        </p>
-      )}
+        {uploading && (
+          <div
+            role="progressbar"
+            aria-label="Progreso de la subida"
+            aria-valuenow={progPct}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            className="w-full h-2 rounded-full overflow-hidden bg-champagne"
+          >
+            <div
+              className="h-full bg-olive rounded-full transition-[width] duration-500 ease-out"
+              style={{ width: `${progPct}%` }}
+            />
+          </div>
+        )}
+
+        {(pending.length > 0 || uploading) && (
+          <button
+            type="button"
+            onClick={handleUpload}
+            disabled={uploading}
+            className="w-full min-h-14 rounded-xl bg-olive font-lato font-bold text-ivory text-lg
+                       hover:brightness-110 active:scale-[0.99] transition duration-150
+                       disabled:cursor-default"
+          >
+            {uploading ? (
+              <span className="flex items-center justify-center gap-3">
+                <span className="w-5 h-5 border-2 border-ivory/40 border-t-ivory
+                                 rounded-full animate-spin shrink-0" aria-hidden="true" />
+                {progText || "Preparando…"}
+              </span>
+            ) : (
+              `${retrying ? "Reintentar" : "Compartir"} ${plural(pending.length)}`
+            )}
+          </button>
+        )}
+      </div>
     </div>
   );
 }

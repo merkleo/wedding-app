@@ -6,7 +6,8 @@ import type { Photo } from "@/lib/types";
 
 interface Props {
   photos: Photo[];
-  onOpenGallery: () => void;
+  /** Con foto: la abre ampliada. Sin foto: abre la cuadrícula. */
+  onOpenGallery: (photo?: Photo) => void;
 }
 
 // ─── Constantes ───────────────────────────────────────────────────────────────
@@ -94,19 +95,18 @@ function MosaicSlot({
   spanClass,
   panDir,
 }: {
-  photo:     Photo | null;
+  photo:     Photo;
   onClick:   () => void;
   spanClass: string;
   panDir:    "down" | "up";
 }) {
-  const [layerA, setLayerA] = useState<Photo | null>(photo);
+  const [layerA, setLayerA] = useState<Photo>(photo);
   const [layerB, setLayerB] = useState<Photo | null>(null);
   const [showB,  setShowB]  = useState(false);
   const activeRef            = useRef<"A" | "B">("A");
-  const prevFilename         = useRef<string | undefined>(photo?.filename);
+  const prevFilename         = useRef(photo.filename);
 
   useEffect(() => {
-    if (!photo) return;
     if (photo.filename === prevFilename.current) return;
 
     const src    = thumbUrl(photo);
@@ -143,25 +143,28 @@ function MosaicSlot({
   const outerClass = [
     spanClass,
     "h-32 sm:h-44",
-    "relative overflow-hidden rounded-xl bg-cream/60 cursor-pointer group",
+    "relative block overflow-hidden rounded-xl bg-champagne/50 group",
   ].join(" ");
 
   return (
-    <div className={outerClass} onClick={onClick}>
+    <button
+      type="button"
+      className={outerClass}
+      onClick={onClick}
+      aria-label={photo.message ? `Ampliar foto: ${photo.message}` : "Ampliar foto"}
+    >
 
       {/* Capa A */}
       <div className="absolute inset-0" style={{ ...layerStyle, opacity: showB ? 0 : 1 }}>
-        {layerA && (
-          <Image
-            src={thumbUrl(layerA)}
-            alt={layerA.message ?? "Foto de boda"}
-            fill
-            loading="eager"
-            className={`object-cover group-hover:brightness-110 transition-[filter] duration-300 ${panClass}`}
-            sizes="(max-width: 640px) 66vw, 50vw"
-            unoptimized
-          />
-        )}
+        <Image
+          src={thumbUrl(layerA)}
+          alt=""
+          fill
+          loading="eager"
+          className={`object-cover group-hover:brightness-110 transition-[filter] duration-300 ${panClass}`}
+          sizes="(max-width: 640px) 66vw, 50vw"
+          unoptimized
+        />
       </div>
 
       {/* Capa B */}
@@ -169,7 +172,7 @@ function MosaicSlot({
         {layerB && (
           <Image
             src={thumbUrl(layerB)}
-            alt={layerB.message ?? "Foto de boda"}
+            alt=""
             fill
             loading="eager"
             className={`object-cover group-hover:brightness-110 transition-[filter] duration-300 ${panClass}`}
@@ -178,7 +181,7 @@ function MosaicSlot({
           />
         )}
       </div>
-    </div>
+    </button>
   );
 }
 
@@ -237,32 +240,23 @@ export default function AnimatedMosaic({ photos, onOpenGallery }: Props) {
 
   useEffect(() => {
     if (photos.length <= SLOTS) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     const timer = setInterval(rotate, INTERVAL_MS);
     return () => clearInterval(timer);
   }, [rotate, photos.length]);
-
-  // Sin fotos
-  if (!photos.length) {
-    return (
-      <div className="text-center py-20">
-        <p className="font-lato text-lg text-warm-brown/60">
-          Aún no hay fotos. ¡Sé el primero en compartir un momento!
-        </p>
-      </div>
-    );
-  }
 
   return (
     <div ref={mosaicRef}>
       <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 sm:gap-3 mb-7">
         {slots.map((photo, i) => {
+          if (!photo) return null; // con menos de 12 fotos no se dibujan huecos
           const [mob, desk] = SLOT_SPANS[i] ?? [1, 1];
           const spanCls = SPAN_CLASSES[`${mob}-${desk}`] ?? "col-span-1";
           return (
             <MosaicSlot
               key={i}
               photo={photo}
-              onClick={onOpenGallery}
+              onClick={() => onOpenGallery(photo)}
               spanClass={spanCls}
               panDir={i % 2 === 0 ? "down" : "up"}
             />
@@ -272,23 +266,11 @@ export default function AnimatedMosaic({ photos, onOpenGallery }: Props) {
 
       <div className="text-center">
         <button
-          onClick={onOpenGallery}
-          className="
-            relative overflow-hidden group/gallery
-            font-lato font-medium text-sm
-            px-7 py-2.5 rounded-full
-            border border-gold text-gold
-            hover:bg-gold hover:text-white
-            transition-colors duration-200
-          "
+          type="button"
+          onClick={() => onOpenGallery()}
+          className="min-h-12 px-7 rounded-full border border-olive text-olive font-lato font-bold
+                     hover:bg-olive hover:text-ivory active:scale-[0.98] transition duration-150"
         >
-          <span
-            aria-hidden="true"
-            className="absolute inset-0 -skew-x-12 -translate-x-full
-                       group-hover/gallery:translate-x-full
-                       bg-gradient-to-r from-transparent via-gold/25 to-transparent
-                       transition-transform duration-600 ease-in-out pointer-events-none"
-          />
           Ver todas las fotos ({photos.length})
         </button>
       </div>

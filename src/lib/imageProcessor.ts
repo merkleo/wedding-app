@@ -7,7 +7,11 @@ sharp.cache(false);
 
 // ─── Constantes ───────────────────────────────────────────────────────────────
 const MAX_SIDE  = 1414; // √2_000_000 ≈ 1414 → máx 2 MP en imágenes cuadradas
-const GOLD      = "#C9A84C";
+
+// Misma paleta que globals.css (librsvg no puede leer variables CSS)
+const SAGE  = "#9CAF88"; // adornos
+const OLIVE = "#4F5D47"; // texto
+const IVORY = "#F7F4EE"; // marco
 
 // ─── Helpers de texto ─────────────────────────────────────────────────────────
 
@@ -73,15 +77,15 @@ function cornerOrnament(
   const vy2 = cy + (dSize + armLen) * vDir;
 
   return `
-    <polygon points="${pts}" fill="${GOLD}" opacity="0.82"/>
+    <polygon points="${pts}" fill="${SAGE}" opacity="0.82"/>
     <line x1="${cx + Math.round(dSize * 0.8 * hDir)}" y1="${cy}"
           x2="${hx2}" y2="${cy}"
-          stroke="${GOLD}" stroke-width="1.3" stroke-linecap="round" opacity="0.60"/>
+          stroke="${SAGE}" stroke-width="1.3" stroke-linecap="round" opacity="0.60"/>
     <line x1="${cx}" y1="${cy + Math.round(dSize * 0.8 * vDir)}"
           x2="${cx}" y2="${vy2}"
-          stroke="${GOLD}" stroke-width="1.3" stroke-linecap="round" opacity="0.60"/>
-    <circle cx="${hx2 + 3 * hDir}" cy="${cy}"  r="2" fill="${GOLD}" opacity="0.50"/>
-    <circle cx="${cx}"              cy="${vy2 + 3 * vDir}" r="2" fill="${GOLD}" opacity="0.50"/>`;
+          stroke="${SAGE}" stroke-width="1.3" stroke-linecap="round" opacity="0.60"/>
+    <circle cx="${hx2 + 3 * hDir}" cy="${cy}"  r="2" fill="${SAGE}" opacity="0.50"/>
+    <circle cx="${cx}"              cy="${vy2 + 3 * vDir}" r="2" fill="${SAGE}" opacity="0.50"/>`;
 }
 
 function separatorLine(y: number, x1: number, x2: number, dSize: number): string {
@@ -95,10 +99,10 @@ function separatorLine(y: number, x1: number, x2: number, dSize: number): string
 
   return `
     <line x1="${x1}" y1="${y}" x2="${cx - Math.round(dSize * 1.4)}" y2="${y}"
-          stroke="${GOLD}" stroke-width="0.9" opacity="0.52"/>
-    <polygon points="${pts}" fill="${GOLD}" opacity="0.68"/>
+          stroke="${SAGE}" stroke-width="0.9" opacity="0.52"/>
+    <polygon points="${pts}" fill="${SAGE}" opacity="0.68"/>
     <line x1="${cx + Math.round(dSize * 1.4)}" y1="${y}" x2="${x2}" y2="${y}"
-          stroke="${GOLD}" stroke-width="0.9" opacity="0.52"/>`;
+          stroke="${SAGE}" stroke-width="0.9" opacity="0.52"/>`;
 }
 
 // ─── Pipeline principal ───────────────────────────────────────────────────────
@@ -204,7 +208,7 @@ export async function processPolaroid(
         x="${FW / 2}" y="${nameY}"
         font-family="Dancing Script, serif"
         font-size="${nameFontSize}"
-        fill="${GOLD}"
+        fill="${OLIVE}"
         text-anchor="middle"
         letter-spacing="0.5"
       >${coupleNames}</text>`
@@ -217,7 +221,7 @@ export async function processPolaroid(
         y="${Math.round(msgStartY + i * lineH)}"
         font-family="Dancing Script, serif"
         font-size="${msgFontSize}"
-        fill="#3d3028"
+        fill="${OLIVE}"
         text-anchor="middle"
       >${escapeXml(line)}</text>`
     )
@@ -227,7 +231,7 @@ export async function processPolaroid(
     x="${FW / 2}" y="${dateY}"
     font-family="Dancing Script, serif"
     font-size="${dateFontSize}"
-    fill="#9a8270"
+    fill="${OLIVE}"
     text-anchor="middle"
   >${escapeXml(formatDate(now))}</text>`;
 
@@ -260,7 +264,7 @@ export async function processPolaroid(
       left:   padSide,
       right:  padSide,
       bottom: padBottom,
-      background: { r: 255, g: 253, b: 248, alpha: 1 },
+      background: IVORY,
     })
     .composite([{ input: Buffer.from(svgOverlay), blend: "over" }])
     .webp({ quality: 87 })   // 82 → 87: mejor calidad, +15% tamaño archivo

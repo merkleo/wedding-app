@@ -1,6 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { ensureFolder, uploadFile, uploadMeta, invalidatePhotosCache } from "@/lib/nextcloud";
 import { processPolaroid, generateThumbnail } from "@/lib/imageProcessor";
+import { isAllowedImage } from "@/lib/imageTypes";
+import { runOnce } from "@/lib/uploadRegistry";
+import type { UploadResult } from "@/lib/types";
 
 const MAX_INPUT_SIZE = 50 * 1024 * 1024; // 50 MB (antes de comprimir)
 
@@ -13,18 +17,35 @@ const MAX_FILES_PER_REQUEST = 20;
 const MAX_MESSAGE_LENGTH = 300;
 
 // Con archivos WebP comprimidos en cliente (~400-700 KB), la RAM por foto es mínima.
-// Subimos a 5 para procesar el chunk entero de una vez sin esperas entre fotos.
+// 5 permite procesar el chunk entero de una vez sin esperas entre fotos.
 const MAX_CONCURRENT = 5;
 
-const ALLOW_TYPES = new Set([
-  "image/jpeg", "image/png", "image/gif",
-  "image/webp", "image/heic", "image/heif", "image/avif",
-]);
+const CLIENT_ID = /^[\w-]{16,64}$/;
+
+class FormatError extends Error {}
+
+/** Limita cuántas tareas corren a la vez; el turno pasa directo al siguiente. */
+function createLimiter(max: number) {
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  return async <T>(task: () => Promise<T>): Promise<T> => {
+    if (active >= max) await new Promise<void>((resolve) => waiting.push(resolve));
+    else active++;
+    try {
+      return await task();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
 
 export async function POST(req: NextRequest) {
   try {
     const form    = await req.formData();
-    const files   = form.getAll("files") as File[];
+    const files   = form.getAll("files").filter((f): f is File => f instanceof File);
+    const ids     = form.getAll("ids").map(String);
     const message = ((form.get("message") as string | null)?.trim() ?? "")
       .slice(0, MAX_MESSAGE_LENGTH);
 
@@ -40,88 +61,58 @@ export async function POST(req: NextRequest) {
 
     await ensureFolder();
 
-    // ── 1. Validación y lectura en memoria ────────────────────────────────────
-    type ValidFile = { raw: Buffer };
-    const valid: ValidFile[] = [];
+    // Solo el procesamiento (CPU) ocupa turno. Las subidas a NextCloud corren
+    // fuera del límite, así la CPU sigue con otra foto mientras la red trabaja.
+    const withCpuSlot = createLimiter(MAX_CONCURRENT);
 
-    for (const file of files) {
-      if (!ALLOW_TYPES.has(file.type)) continue;
-      if (file.size > MAX_INPUT_SIZE) {
-        return NextResponse.json(
-          { error: `"${file.name}" supera los 50 MB permitidos` },
-          { status: 400 }
-        );
-      }
-      valid.push({ raw: Buffer.from(await file.arrayBuffer()) });
-    }
+    const savePhoto = async (file: File, base: string) => {
+      const [processed, thumb] = await withCpuSlot(async () => {
+        const raw = Buffer.from(await file.arrayBuffer());
+        try {
+          return await Promise.all([
+            processPolaroid(raw, message || undefined),
+            generateThumbnail(raw),
+          ]);
+        } catch (err) {
+          console.error("[upload] imagen no procesable", err);
+          throw new FormatError();
+        }
+      });
 
-    if (!valid.length) {
-      return NextResponse.json(
-        { error: "Ningún archivo tiene formato de imagen válido" },
-        { status: 400 }
-      );
-    }
-
-    // ── 2. Worker-pool con uploads desacoplados del procesamiento ─────────────
-    //
-    // PATRÓN ANTERIOR (cuello de botella):
-    //   worker: [⚙️ procesar] → AWAIT [⬆️ subir a NextCloud] → [⚙️ procesar siguiente]
-    //   → CPU inactivo mientras espera la red. Con 3 workers y 5 fotos: ~8 s.
-    //
-    // PATRÓN NUEVO (CPU + red en paralelo):
-    //   worker: [⚙️ procesar] → DISPARA upload sin await → [⚙️ procesar siguiente]
-    //   → los uploads corren en background mientras se procesa la siguiente foto.
-    //   → al final se espera que todos los uploads pendientes terminen.
-    //   Con 5 workers y 5 fotos: ~4 s (todos procesan al mismo tiempo y
-    //   todos los uploads se disparan juntos al terminar el procesamiento).
-
-    const uploaded: string[] = [];
-    const pendingUploads: Promise<void>[] = [];
-    const queue = [...valid];
-
-    const worker = async () => {
-      while (queue.length) {
-        const item = queue.shift();
-        if (!item) break;
-
-        // Polaroid + thumbnail en paralelo (no tienen dependencia entre sí)
-        const [processed, thumb] = await Promise.all([
-          processPolaroid(item.raw, message || undefined),
-          generateThumbnail(item.raw),
-        ]);
-
-        const ts            = Date.now();
-        const rnd           = Math.random().toString(36).slice(2, 8);
-        const filename      = `${ts}-${rnd}.webp`;
-        const thumbFilename = `${ts}-${rnd}.thumb.webp`;
-
-        // CLAVE: disparar las 3 subidas a NextCloud SIN await.
-        // El worker pasa inmediatamente a procesar la siguiente foto.
-        // CPU y red trabajan simultáneamente en lugar de secuencialmente.
-        pendingUploads.push(
-          Promise.all([
-            uploadFile(filename,      processed, "image/webp"),
-            uploadFile(thumbFilename, thumb,     "image/webp"),
-            message ? uploadMeta(filename, message) : Promise.resolve(),
-          ]).then(() => { uploaded.push(filename); })
-        );
-      }
+      const filename = `${base}.webp`;
+      await Promise.all([
+        uploadFile(filename,             processed, "image/webp"),
+        uploadFile(`${base}.thumb.webp`, thumb,     "image/webp"),
+        message ? uploadMeta(filename, message) : Promise.resolve(),
+      ]);
     };
 
-    // Lanzar MAX_CONCURRENT workers en paralelo
-    await Promise.all(
-      Array.from({ length: Math.min(MAX_CONCURRENT, valid.length) }, worker)
+    // Cada foto informa su propio resultado: el cliente reintenta solo las que
+    // fallaron, y runOnce() evita guardar dos veces la misma.
+    const results: UploadResult[] = await Promise.all(
+      files.map(async (file, i): Promise<UploadResult> => {
+        const id = CLIENT_ID.test(ids[i] ?? "") ? ids[i] : randomUUID();
+
+        if (!isAllowedImage(file))      return { id, ok: false, error: "format" };
+        if (file.size > MAX_INPUT_SIZE) return { id, ok: false, error: "size" };
+
+        try {
+          await runOnce(id, (base) => savePhoto(file, base));
+          return { id, ok: true };
+        } catch (err) {
+          if (err instanceof FormatError) return { id, ok: false, error: "format" };
+          // El detalle (URLs internas, respuestas WebDAV) solo va al log
+          console.error("[upload]", err);
+          return { id, ok: false, error: "server" };
+        }
+      })
     );
 
-    // Esperar que todos los uploads en vuelo terminen antes de responder
-    await Promise.all(pendingUploads);
-
     // Las fotos nuevas deben aparecer de inmediato en el próximo listado
-    invalidatePhotosCache();
+    if (results.some((r) => r.ok)) invalidatePhotosCache();
 
-    return NextResponse.json({ success: true, files: uploaded });
+    return NextResponse.json({ results });
   } catch (err) {
-    // El detalle (URLs internas de NextCloud, respuestas WebDAV) solo va al log
     console.error("[upload]", err);
     return NextResponse.json(
       { error: "No se pudieron procesar las fotos. Intenta de nuevo." },

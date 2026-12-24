@@ -11,3 +11,14 @@ export interface Photo {
   contentType: string;
   size: number;
 }
+
+/** Motivo por el que una foto concreta no se guardó.
+ *  "server" es el único que tiene sentido reintentar sin cambiar la foto. */
+export type UploadErrorCode = "format" | "size" | "server";
+
+/** Resultado por foto de /api/upload: una foto fallida no arrastra a las demás. */
+export interface UploadResult {
+  id: string;
+  ok: boolean;
+  error?: UploadErrorCode;
+}
